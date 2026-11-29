@@ -57,3 +57,5 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+[tool.vercel]
+entrypoint = "src.quantrag.api:app"
