@@ -1,0 +1,26 @@
+services:
+  quantrag:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: quantrag:latest
+    container_name: quantrag
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MCP_TRANSPORT: streamable-http
+      QUANTRAG_REQUIRE_AUTH: "1"
+      PORT: "8080"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('PORT', '8080'))
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
