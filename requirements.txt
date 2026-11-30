@@ -1,6 +1,0 @@
-fastapi
-uvicorn
-anyio
-starlette
-pydantic
-pydantic_core

@@ -388,12 +388,3 @@ async def search(payload: SearchRequest) -> dict[str, Any]:
         "count": len(hits),
         "mode": payload.mode or svc.settings.mode,
     }
-
-
-try:
-    from workers import asgi as _workers_asgi
-except ImportError:
-    _workers_asgi = None
-
-if _workers_asgi is not None:
-    Default = _workers_asgi.entrypoint(app)
