@@ -1,30 +1,134 @@
 # QuantRAG
 
-QuantRAG is a retrieval-augmented quantitative-finance service exposed both as
-an MCP server and a REST API. It answers strictly from a prebuilt knowledge
-base, returns citations, and can run locally over stdio or in a container over
-Streamable HTTP. See `DEPLOY.md` for container and cloud deployment.
+**A citation-grounded question-answering system for Quantitative Finance, deployed on AWS.**
+
+QuantRAG answers questions about option pricing, risk, trading and ML-in-finance
+**only from a curated knowledge base** of lecture notes, textbooks and research
+papers, and cites the source of every answer. If the answer is not in the
+sources, it says so instead of making one up.
+
+It is exposed both as a **REST API (FastAPI)** and as an **MCP server**, so it can
+be used by applications and by AI agents (Claude Desktop, Claude Code, ...).
+
+| | |
+|---|---|
+| Knowledge base | 377 chunks from curated quant-finance sources (lecture notes, arXiv papers, textbooks) |
+| Retrieval | Hybrid: BM25 + TF-IDF vectors, min-max fused (`alpha = 0.5`) |
+| Answering | LLM via OpenRouter, grounded prompt with numbered citations |
+| Interfaces | REST (`/health`, `/search`, `/ask`) + MCP (`/mcp`, stdio) |
+| Cloud | AWS: S3 (artifact storage) + EC2 (API hosting) |
+| Tests | 25 offline test modules (pytest), no credentials needed |
+
+---
+
+## Team
+
+| Member | Contribution |
+|---|---|
+| **Akram Ehab Abdelhakam** | Cloud deployment on AWS (S3 + EC2), FastAPI REST service, LLM selection and evaluation of the deployed model on the cloud, applying the cloud-computing concepts from our university course |
+| **Youssef Magdy** | Co-originator of the idea, MCP server, contributed to the RAG pipeline |
+| **Soliman Walid** | Co-originator of the idea |
+| **Ahmed** | Collected the knowledge-base data from references and lecture notes |
 
 ---
 
 ## Architecture
 
-```
-MCP client  ──stdio──▶  quantrag.server  ──▶  quantrag.openrouter  ──HTTPS──▶  OpenRouter
- (tools/list,            (FastMCP tool           (httpx, Chat
-  tools/call)             ask_quant_question)      Completions API)
+```mermaid
+flowchart LR
+    subgraph Dev["Source"]
+        GH["GitHub repository"]
+    end
+    subgraph AWS["AWS (us-east-2)"]
+        S3["Amazon S3<br/>private, SSE-S3 encrypted,<br/>versioned, SHA-256 verified"]
+        EC2["Amazon EC2<br/>Amazon Linux 2023<br/>systemd + uvicorn :8080"]
+    end
+    subgraph App["QuantRAG service"]
+        API["FastAPI<br/>/health /search /ask /mcp"]
+        RET["Hybrid retriever<br/>BM25 + TF-IDF"]
+        KB[("Knowledge base<br/>377 chunks")]
+    end
+    LLM["LLM via OpenRouter"]
+    USER["Client<br/>PowerShell / curl / MCP agent"]
+
+    GH -->|"verified upload"| S3
+    GH -->|"deploy"| EC2
+    EC2 --> API
+    USER -->|"HTTP + X-API-Key"| API
+    API --> RET --> KB
+    API -->|"/ask only"| LLM
 ```
 
 | Module | Responsibility |
 |---|---|
-| `src/quantrag/config.py` | Reads `OPENROUTER_*` environment variables (plus `.env` for local dev) into a validated, frozen `Settings` object. |
-| `src/quantrag/openrouter.py` | All HTTP logic: request building, auth header, error/timeout/rate-limit/malformed-response handling. Knows nothing about MCP. |
-| `src/quantrag/errors.py` | Exception hierarchy (`ConfigurationError`, `Upstream*Error`, …) plus a `redact()` helper so credentials never reach an error message. |
-| `src/quantrag/server.py` | FastMCP server, the `ask_quant_question` tool, logging setup and the stdio entry point. |
+| `src/quantrag/api.py` | FastAPI app: `/health`, `/search`, `/ask`, and the MCP endpoint at `/mcp`; API-key auth |
+| `src/quantrag/service.py` | `RagService`: one retrieval + answering pipeline shared by REST and MCP |
+| `src/quantrag/bm25.py`, `hybrid_retriever.py`, `retriever.py` | Lexical, vector and hybrid retrieval |
+| `src/quantrag/rag.py` | Grounded prompt construction and citation checking |
+| `src/quantrag/server.py` | FastMCP server (`ask_quant_question`, `search_quant_kb`) |
+| `src/quantrag/openrouter.py` | OpenRouter HTTP client with error, timeout and rate-limit handling |
+| `src/quantrag/ingest/` | Offline pipeline: fetch, extract (formula-aware), chunk |
+| `src/quantrag/config.py`, `errors.py` | Validated configuration and credential redaction |
 
-The MCP layer only depends on the small `ChatCompleter` protocol
-(`complete(prompt, *, system=None) -> str`), so the HTTP client can be swapped
-or mocked without touching the tool handler.
+---
+
+## Cloud deployment on AWS
+
+The project was deployed on AWS to apply the cloud-computing concepts from our
+course: **separating storage from compute**, **least exposure**, **encryption at
+rest** and **verifiable data integrity**.
+
+### 1. Storage: Amazon S3
+
+The project artifacts (source, tests, docs, configs and an upload manifest)
+are stored in a dedicated S3 bucket under `research/quantrag-rag/`:
+
+- **Block all public access:** on. Object ownership is bucket-owner-enforced, so ACLs are disabled.
+- **Default encryption:** SSE-S3 (AES-256)
+- **Bucket versioning:** enabled
+- **Integrity:** a SHA-256 manifest was generated locally, every object was uploaded with the
+  S3 SHA-256 additional checksum, and **71/71 objects matched**. ETags were not used as checksums.
+- **Secrets excluded:** `.env` files and keys are never uploaded.
+
+### 2. Compute: Amazon EC2
+
+The API runs on an EC2 instance (Amazon Linux 2023, t3 family) as a `systemd`
+service, started automatically by [`deploy/aws/ec2-user-data.sh`](deploy/aws/ec2-user-data.sh):
+
+- **Security group:** only inbound TCP `8080` is open. There is no SSH.
+- **IMDSv2:** required
+- **Application auth:** `QUANTRAG_REQUIRE_AUTH=1`. `/search`, `/ask` and `/mcp` need an
+  `X-API-Key`. Only `/health` is public.
+- **Secrets:** stored in a root-only `/etc/quantrag.env` on the instance, never in the repo or the image.
+- **Restart policy:** `Restart=always`
+
+### 3. Testing the live service
+
+```powershell
+# Health check (public)
+Invoke-RestMethod http://<EC2_PUBLIC_IP>:8080/health
+# status
+# ------
+# ok
+
+# Search the knowledge base (needs the API key)
+$h = @{ "X-API-Key" = "<YOUR_QUANTRAG_API_KEY>" }
+$body = @{ query = "What is the Black-Scholes PDE?"; k = 3 } | ConvertTo-Json
+Invoke-RestMethod http://<EC2_PUBLIC_IP>:8080/search -Method Post -Headers $h -ContentType application/json -Body $body
+
+# Grounded answer with citations (also needs OPENROUTER_API_KEY on the server)
+$body = @{ question = "Explain delta hedging"; k = 3 } | ConvertTo-Json
+Invoke-RestMethod http://<EC2_PUBLIC_IP>:8080/ask -Method Post -Headers $h -ContentType application/json -Body $body
+```
+
+Example questions:
+`How is Value at Risk calculated?`, `How is Monte Carlo simulation used to price options?`,
+`What is pairs trading and how is cointegration used?`,
+`How is reinforcement learning used for portfolio management?`.
+An out-of-scope question, such as `Who won the 2022 World Cup?`, returns an explicit
+"not found in the sources" answer.
+
+Container deployment to other platforms, such as Cloud Run, is described in [`DEPLOY.md`](DEPLOY.md).
 
 ---
 
@@ -88,7 +192,8 @@ README.
 ## Installation
 
 ```bash
-cd /data/projects/proj26/Cloud_project_clean
+git clone https://github.com/akram-ehab-abdelhakam/quantrag-deploy
+cd quantrag-deploy
 
 # with uv (creates .venv and installs the project in editable mode)
 uv sync --extra dev
@@ -141,7 +246,7 @@ uv run python -m quantrag  # module entry point
 For a quick manual smoke test (the server waits for MCP messages on stdin):
 
 ```bash
-OPENROUTER_API_KEY=sk-or-... OPENROUTER_MODEL=openai/gpt-4o-mini uv run quantrag
+OPENROUTER_API_KEY=<your-openrouter-key> OPENROUTER_MODEL=openai/gpt-4o-mini uv run quantrag
 ```
 
 `stdout` is reserved for the MCP protocol; all diagnostics are written to
@@ -161,11 +266,11 @@ Add to your client configuration (`claude_desktop_config.json`):
     "quantrag": {
       "command": "uv",
       "args": [
-        "--directory", "/data/projects/proj26/Cloud_project_clean",
+        "--directory", "/path/to/quantrag-deploy",
         "run", "quantrag"
       ],
       "env": {
-        "OPENROUTER_API_KEY": "sk-or-...",
+        "OPENROUTER_API_KEY": "<your-openrouter-key>",
         "OPENROUTER_MODEL": "openai/gpt-4o-mini"
       }
     }
@@ -179,10 +284,10 @@ Add to your client configuration (`claude_desktop_config.json`):
 {
   "mcpServers": {
     "quantrag": {
-      "command": "/data/projects/proj26/Cloud_project_clean/.venv/bin/python",
+      "command": "/path/to/quantrag-deploy/.venv/bin/python",
       "args": ["-m", "quantrag"],
       "env": {
-        "OPENROUTER_API_KEY": "sk-or-...",
+        "OPENROUTER_API_KEY": "<your-openrouter-key>",
         "OPENROUTER_MODEL": "openai/gpt-4o-mini"
       }
     }
@@ -250,29 +355,32 @@ message and that the API key never appears on stdout or stderr.
 
 ---
 
+---
+
 ## Project layout
 
 ```
-Cloud_project_clean/
-├── .env.example           # placeholder configuration
-├── .gitignore
-├── pyproject.toml
-├── README.md
+quantrag-deploy/
+├── .env.example              # placeholder configuration (no real keys)
+├── Dockerfile                # container image (no secrets baked in)
+├── DEPLOY.md                 # container / Cloud Run deployment notes
+├── deploy/aws/
+│   └── ec2-user-data.sh      # EC2 bootstrap: install, systemd service, auth
+├── data/
+│   ├── index/                # prebuilt index: chunks, TF-IDF vectors, manifest
+│   └── *.csv                 # curated source lists
+├── docs/                     # corpus notes and audit
+├── scripts/                  # index build, retrieval evaluation, ground truth
 ├── src/quantrag/
-│   ├── __init__.py
-│   ├── __main__.py        # python -m quantrag
-│   ├── config.py          # environment/.env configuration
-│   ├── errors.py          # error types + redaction
-│   ├── openrouter.py      # httpx Chat Completions client
-│   └── server.py          # FastMCP server + ask_quant_question
-└── tests/
-    ├── conftest.py
-    ├── test_config.py
-    ├── test_errors.py
-    ├── test_openrouter.py
-    ├── test_server.py
-    ├── test_integration_stdio.py
-    └── test_smoke_openrouter.py   # opt-in live test (QUANTRAG_SMOKE=1)
+│   ├── api.py                # FastAPI app (+ MCP at /mcp)
+│   ├── service.py            # shared RAG pipeline
+│   ├── bm25.py / hybrid_retriever.py / retriever.py
+│   ├── rag.py                # grounded prompt + citations
+│   ├── server.py             # FastMCP server
+│   ├── openrouter.py         # LLM client
+│   ├── ingest/               # fetch / extract / chunk pipeline
+│   └── providers/            # LLM provider factory
+└── tests/                    # 25 offline test modules
 ```
 
 ---
@@ -280,9 +388,15 @@ Cloud_project_clean/
 ## Limitations
 
 * Vector storage is an in-memory JSON index (no external vector database).
-* Authentication is a single shared API key (or a static key list), not per-user identity.
-* No streaming, tool-calling or multi-turn conversation state in the upstream request.
-* The model id must exist on your OpenRouter account — this project does not
-  provision or assume any particular model.
-* The upstream request has a single system prompt; prompt versioning is not
-  implemented yet.
+* The bundled index uses a local TF-IDF embedder (lexical vectors, not neural embeddings).
+* Authentication is a static API-key list, not per-user identity.
+* No streaming or multi-turn conversation state.
+* The model id must exist on your OpenRouter account.
+* The EC2 public IP changes when the instance is stopped and started (no Elastic IP is attached).
+
+---
+
+## Acknowledgements
+
+Built as a university Cloud Computing project. Thanks to our instructor for the
+guidance and feedback.
