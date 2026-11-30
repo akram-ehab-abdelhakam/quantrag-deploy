@@ -26,8 +26,8 @@ be used by applications and by AI agents (Claude Desktop, Claude Code, ...).
 | Member | Contribution |
 |---|---|
 | **Akram Ehab Abdelhakam** | Cloud deployment on AWS (S3 + EC2), FastAPI REST service, LLM selection and evaluation of the deployed model on the cloud, applying the cloud-computing concepts from our university course |
-| **Youssef Magdy** | Co-originator of the idea, MCP server, contributed to the RAG pipeline |
-| **Soliman Walid** | Co-originator of the idea |
+| **Youssef Magdy** | Originator of the idea, MCP server, contributed to the RAG pipeline |
+| **Soliman Walid** | Contributed to the RAG pipeline |
 | **Ahmed** | Collected the knowledge-base data from references and lecture notes |
 
 ---
